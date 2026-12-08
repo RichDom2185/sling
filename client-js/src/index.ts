@@ -230,6 +230,11 @@ export class SlingClient extends TypedEmitter<SlingClientEvents> {
     for (let i = flush.startingId; i < maxId; ++i) {
       const displayMessage = this._displayBuffer.get(i);
       if (!displayMessage) {
+        if (this._lastProcessedMessageId !== undefined && i <= this._lastProcessedMessageId) {
+          // Messages are processed in order, so an id that is already behind us and has no
+          // display chunk belongs to another message type (e.g. monitor) sent in between.
+          continue;
+        }
         return;
       }
       if (displayType && displayType !== displayMessage.displayType) {

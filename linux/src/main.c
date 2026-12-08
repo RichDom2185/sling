@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <fcntl.h>
 #include <getopt.h>
@@ -324,8 +325,10 @@ static void read_and_send_peripheral_data(char filename[], char prop_names[][PRO
   char buffer[64];
   char property[FILENAME_LEN];
 
-  config.monitor_start_counter = config.message_counter;
+  // The hello must come first: it is only sent while the counter is still zero.
+  send_hello_if_zero();
 
+  config.monitor_start_counter = config.message_counter;
 
   for (int i = 0; i < props_count; ++i) {
     FILE *fp;
@@ -347,9 +350,9 @@ static void read_and_send_peripheral_data(char filename[], char prop_names[][PRO
       struct sling_message_monitor *to_send = (struct sling_message_monitor *) out;
       to_send->message_counter = config.message_counter++;
       to_send->is_flush = 0;
-      strcpy(to_send->string, buffer);
+      // The string is sent without its terminating NUL, so copy exactly recv_size bytes.
+      memcpy(to_send->string, buffer, recv_size);
 
-      send_hello_if_zero();
       check_mosq(mosquitto_publish(mosq, NULL, config.outtopic_monitor, recv_size + sizeof(struct sling_message_monitor), to_send, 1, false));
     }
     fclose(fp);
@@ -363,6 +366,14 @@ static void read_and_send_peripheral_data(char filename[], char prop_names[][PRO
     flush_monitor->starting_id = config.monitor_start_counter;
     check_mosq(mosquitto_publish(mosq, NULL, config.outtopic_monitor, sizeof(struct sling_message_monitor_flush), flush_monitor, 1, false));
   }
+}
+
+#define MONITOR_POLL_INTERVAL_MS 1000
+
+static uint64_t monotonic_ms(void) {
+  struct timespec ts;
+  check_posix(clock_gettime(CLOCK_MONOTONIC, &ts), "clock_gettime");
+  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
 }
 
 static int main_loop(void) {
@@ -387,9 +398,19 @@ static int main_loop(void) {
   main_loop_epoll_add(main_loop_epoll_mosq, mosqfd);
   main_loop_epoll_add(main_loop_epoll_child, sigchldfd);
 
+  uint64_t next_poll_ms = 0;
+
   while (1) {
-    get_peripherals();
-    int nfds = check_posix(epoll_wait(config.epollfd, events, max_events, 1000), "epoll_wait");
+    // Poll the peripherals on a timer. Publishing wakes the MQTT socket (acknowledgements),
+    // so polling on every epoll wakeup would turn into a busy loop.
+    uint64_t now_ms = monotonic_ms();
+    if (now_ms >= next_poll_ms) {
+      get_peripherals();
+      now_ms = monotonic_ms();
+      next_poll_ms = now_ms + MONITOR_POLL_INTERVAL_MS;
+    }
+    int timeout_ms = (int) (next_poll_ms - now_ms);
+    int nfds = check_posix(epoll_wait(config.epollfd, events, max_events, timeout_ms), "epoll_wait");
     for (int n = 0; n < nfds; ++n) {
       struct epoll_event *ev = events + n;
       switch (ev->data.u32) {
